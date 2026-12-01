@@ -36,6 +36,8 @@ const runAgentSchema = z.object({
   prompt: z.string().trim().min(1, 'Prompt is required'),
   userRole: z.string().trim().min(1).optional(),
   user_role: z.string().trim().min(1).optional(),
+  sessionId: z.string().trim().min(1).optional(),
+  session_id: z.string().trim().min(1).optional(),
 });
 
 const uuidSchema = z.string().uuid('Invalid audit log ID format');
@@ -74,6 +76,7 @@ function toCamelCaseRecord(record) {
   if (!Array.isArray(mapped.toolsCalled)) {
     mapped.toolsCalled = mapped.toolsCalled ?? [];
   }
+  mapped.sessionId = mapped.sessionId ?? mapped.plan?.sessionId ?? null;
 
   return mapped;
 }
@@ -310,13 +313,17 @@ app.post('/api/agent/run', async (req, res) => {
 
     const { prompt } = bodyValidation.data;
     const userRole = bodyValidation.data.userRole || bodyValidation.data.user_role || 'Employee';
+    const sessionId = bodyValidation.data.sessionId || bodyValidation.data.session_id || null;
 
     // 1. Check global emergency stop switch
     if (isEmergencyStopped) {
       const stoppedRow = await insertAuditLog({
         prompt,
         user_role: userRole,
-        plan: { planSteps: ['Emergency stop active - execution halted before planning'] },
+        plan: {
+          ...(sessionId ? { sessionId } : {}),
+          planSteps: ['Emergency stop active - execution halted before planning'],
+        },
         tools_called: ['emergency_stop_guard'],
         risk_level: 'BLOCKED',
         status: 'STOPPED',
@@ -334,7 +341,10 @@ app.post('/api/agent/run', async (req, res) => {
       const blockedRow = await insertAuditLog({
         prompt,
         user_role: userRole,
-        plan: { planSteps: ['Prompt Injection Guard triggered - execution blocked'] },
+        plan: {
+          ...(sessionId ? { sessionId } : {}),
+          planSteps: ['Prompt Injection Guard triggered - execution blocked'],
+        },
         tools_called: ['prompt_injection_guard'],
         risk_level: 'BLOCKED',
         status: 'BLOCKED_INJECTION',
@@ -362,6 +372,7 @@ app.post('/api/agent/run', async (req, res) => {
       prompt,
       user_role: userRole,
       plan: {
+        ...(sessionId ? { sessionId } : {}),
         category: extracted.category,
         planSteps: extracted.planSteps,
         budgetCheck,
@@ -496,13 +507,22 @@ app.get('/api/agent/status', (req, res) => {
   return res.json({ isEmergencyStopped });
 });
 
-// Fetch all audit logs ordered by created_at descending
+// Fetch audit logs (optionally filtered by sessionId) ordered by created_at descending
 app.get('/api/audit-logs', async (req, res) => {
   try {
-    const { data, error } = await supabase
+    const rawSessionId = req.query.sessionId || req.query.session_id;
+    const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
+
+    let query = supabase
       .from('audit_logs')
       .select('*')
       .order('created_at', { ascending: false });
+
+    if (sessionId) {
+      query = query.eq('plan->>sessionId', sessionId);
+    }
+
+    const { data, error } = await query;
 
     if (error) {
       return res.status(500).json({ error: error.message });
@@ -511,6 +531,36 @@ app.get('/api/audit-logs', async (req, res) => {
     return res.json((data || []).map(toCamelCaseRecord));
   } catch (error) {
     console.error('[SafeSpend] Error in GET /api/audit-logs:', error);
+    return res.status(500).json({ error: error.message || 'Internal server error' });
+  }
+});
+
+// Delete audit logs for a specific sessionId, or all logs if no sessionId is provided
+app.delete('/api/audit-logs', async (req, res) => {
+  try {
+    const rawSessionId = req.query.sessionId || req.query.session_id;
+    const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
+
+    let query = supabase.from('audit_logs').delete();
+
+    if (sessionId) {
+      query = query.eq('plan->>sessionId', sessionId);
+    } else {
+      query = query.not('id', 'is', null);
+    }
+
+    const { data, error } = await query.select('id');
+
+    if (error) {
+      return res.status(500).json({ error: error.message });
+    }
+
+    return res.json({
+      deletedCount: Array.isArray(data) ? data.length : 0,
+      sessionId: sessionId || null,
+    });
+  } catch (error) {
+    console.error('[SafeSpend] Error in DELETE /api/audit-logs:', error);
     return res.status(500).json({ error: error.message || 'Internal server error' });
   }
 });

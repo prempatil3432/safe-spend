@@ -14,11 +14,31 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   UserCheck,
   XCircle,
 } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+const SESSION_STORAGE_KEY = 'safespend_session_id';
+
+function getOrCreateSessionId() {
+  try {
+    const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing && existing.trim()) {
+      return existing.trim();
+    }
+    const randomPart =
+      typeof window.crypto?.randomUUID === 'function'
+        ? window.crypto.randomUUID()
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const newSessionId = `sess_${randomPart}`;
+    window.localStorage.setItem(SESSION_STORAGE_KEY, newSessionId);
+    return newSessionId;
+  } catch {
+    return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
 
 const DEMO_PROMPTS = [
   {
@@ -108,6 +128,7 @@ function StatusBadge({ status }) {
 }
 
 export default function App() {
+  const [sessionId] = useState(() => getOrCreateSessionId());
   const [prompt, setPrompt] = useState('');
   const [userRole, setUserRole] = useState('Employee');
   const [isEmergencyStopped, setIsEmergencyStopped] = useState(false);
@@ -118,13 +139,16 @@ export default function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [isTogglingStop, setIsTogglingStop] = useState(false);
   const [isLoadingLogs, setIsLoadingLogs] = useState(true);
+  const [isClearingLogs, setIsClearingLogs] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
 
   const fetchAuditLogs = useCallback(async () => {
     try {
       setIsLoadingLogs(true);
-      const res = await fetch(`${API_URL}/api/audit-logs`);
+      const res = await fetch(
+        `${API_URL}/api/audit-logs?sessionId=${encodeURIComponent(sessionId)}`
+      );
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.error || 'Failed to fetch audit logs');
@@ -138,7 +162,7 @@ export default function App() {
     } finally {
       setIsLoadingLogs(false);
     }
-  }, []);
+  }, [sessionId]);
 
   const fetchEmergencyStatus = useCallback(async () => {
     try {
@@ -194,7 +218,7 @@ export default function App() {
       const res = await fetch(`${API_URL}/api/agent/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: prompt.trim(), userRole }),
+        body: JSON.stringify({ prompt: prompt.trim(), userRole, sessionId }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -230,6 +254,27 @@ export default function App() {
       setErrorMessage(err.message || `Error during ${action}`);
     } finally {
       setActionLoadingId(null);
+    }
+  }
+
+  async function handleClearLogs() {
+    try {
+      setIsClearingLogs(true);
+      setErrorMessage('');
+      const res = await fetch(
+        `${API_URL}/api/audit-logs?sessionId=${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to clear session logs');
+      }
+      setActiveTrace(null);
+      await fetchAuditLogs();
+    } catch (err) {
+      setErrorMessage(err.message || 'Failed to clear session logs');
+    } finally {
+      setIsClearingLogs(false);
     }
   }
 
@@ -711,23 +756,41 @@ export default function App() {
         {/* Bottom Section: Complete Audit Log Table */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900/80 shadow-xl">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-6 py-4">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <Clock className="h-5 w-5 text-slate-400" />
               <h2 className="text-base font-semibold text-white">Complete Audit Log</h2>
               <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-300">
                 {auditLogs.length} {auditLogs.length === 1 ? 'record' : 'records'}
               </span>
+              <span
+                title={sessionId}
+                className="rounded-md border border-slate-700/80 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-400"
+              >
+                {sessionId.slice(0, 14)}...
+              </span>
             </div>
 
-            <button
-              type="button"
-              onClick={fetchAuditLogs}
-              disabled={isLoadingLogs}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-60"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${isLoadingLogs ? 'animate-spin' : ''}`} />
-              Refresh Logs
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleClearLogs}
+                disabled={isClearingLogs || auditLogs.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isClearingLogs ? 'Clearing...' : 'Clear Logs'}
+              </button>
+
+              <button
+                type="button"
+                onClick={fetchAuditLogs}
+                disabled={isLoadingLogs}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isLoadingLogs ? 'animate-spin' : ''}`} />
+                Refresh Logs
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
